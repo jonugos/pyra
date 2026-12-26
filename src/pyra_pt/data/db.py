@@ -222,12 +222,52 @@ def init_schema(conn: sqlite3.Connection) -> None:
             value TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS global_weather_daily (
+            region_id TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            date TEXT NOT NULL,
+            tmin_c REAL,
+            tmax_c REAL,
+            tmean_c REAL,
+            tapp_max_c REAL,
+            rh_mean_pct REAL,
+            solar_mj REAL,
+            twb_max_c REAL,
+            hi_max_c REAL,
+            PRIMARY KEY (region_id, date)
+        );
+
+        CREATE TABLE IF NOT EXISTS global_aq_daily (
+            region_id TEXT NOT NULL,
+            date TEXT NOT NULL,
+            pm25_max REAL,
+            o3_max REAL,
+            PRIMARY KEY (region_id, date)
+        );
+
+        CREATE TABLE IF NOT EXISTS global_mortality_weekly (
+            region_id TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            country_iso3 TEXT NOT NULL,
+            age_group TEXT NOT NULL,
+            iso_year INTEGER NOT NULL,
+            iso_week INTEGER NOT NULL,
+            week_start_date TEXT NOT NULL,
+            week_end_date TEXT NOT NULL,
+            deaths REAL NOT NULL,
+            source TEXT,
+            PRIMARY KEY (region_id, age_group, iso_year, iso_week)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_sico_uls_date ON sico_uls_daily(date);
         CREATE INDEX IF NOT EXISTS idx_sico_dist_date ON sico_district_daily(date);
         CREATE INDEX IF NOT EXISTS idx_weather_date ON synoptic_weather_daily(date);
         CREATE INDEX IF NOT EXISTS idx_nwp_hindcast_date ON nwp_hindcast_daily(date, lead_days);
         CREATE INDEX IF NOT EXISTS idx_aq_date ON air_quality_daily(date);
         CREATE INDEX IF NOT EXISTS idx_sns_ed_date ON sns_ed_regional_daily(date);
+        CREATE INDEX IF NOT EXISTS idx_global_weather_reg ON global_weather_daily(region_id, date);
+        CREATE INDEX IF NOT EXISTS idx_global_aq_reg ON global_aq_daily(region_id, date);
+        CREATE INDEX IF NOT EXISTS idx_global_mort_reg ON global_mortality_weekly(region_id, age_group, week_start_date);
         """
     )
     _ensure_columns(conn, "sico_national_age_daily", [("deaths_75p", "REAL")])

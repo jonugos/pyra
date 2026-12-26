@@ -567,6 +567,15 @@ def get_audit_report():
     )
 
 
+@app.get("/api/global/summary")
+def get_global_summary():
+    """Return country-agnostic 3-tier global & cross-border validation summary if available."""
+    p = MODEL_STATE_PATH.parent / "global_crossborder_validation.json"
+    if not p.exists():
+        return JSONResponse({"status": "not_generated", "message": "Run scripts/09_validate_global_crossborder.py"})
+    return JSONResponse(_sanitize_json(json.loads(p.read_text(encoding="utf-8"))))
+
+
 @app.post("/api/sync")
 async def trigger_live_sync():
     if _SYNC_LOCK.locked():

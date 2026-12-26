@@ -23,6 +23,15 @@ from pyra_pt.data.db import get_connection, utc_now_iso
 from pyra_pt.data.nwp_hindcast import sync_nwp_hindcasts
 from pyra_pt.data.weather_nwp import compute_noaa_heat_index_c, compute_stull_wet_bulb_c
 from pyra_pt.learning.self_improver import AUDIT_REPORT_PATH
+from pyra_pt.models.scoring_and_dca import (
+    compute_crpss,
+    compute_decision_curve_net_benefit,
+    compute_reliability_bins,
+    compute_winkler_skill,
+    diebold_mariano_hac_pvalue,
+    moving_block_bootstrap_auc_ci,
+    moving_block_bootstrap_skill_ci,
+)
 from pyra_pt.models.national_dlnm import (
     _build_lag_block,
     _calibrate_excess15_probability,
@@ -364,6 +373,28 @@ def run_validation() -> Dict[str, Any]:
             provisional_mask=provisional_mask,
             mun_weather_cache=mun_cache_obs,
         )
+        # True National Clinical-Portal Blackout Prior: BOTH local ULS and Mainland National Prior lose ED post-2022-05-01
+        outage_global_mask = dt >= pd.Timestamp("2022-05-01")
+        ed_by_reg_blackout = {
+            reg: {
+                **ed_d,
+                "ed_vol_z": np.where(outage_global_mask, 0.0, ed_d["ed_vol_z"]),
+                "ed_acuity_z": np.where(outage_global_mask, 0.0, ed_d["ed_acuity_z"]),
+                "clinical_avail": np.where(outage_global_mask, False, ed_d["clinical_avail"]),
+            }
+            for reg, ed_d in ed_by_reg.items()
+        }
+        nat_prior_blackout = fit_mainland_national_prior(
+            dates=dates,
+            uls_piv=uls_piv,
+            meta_uls_41=meta["uls_41"],
+            weather_pivots=weather_pivots,
+            aq_pivots=aq_pivots,
+            ed_by_reg=ed_by_reg_blackout,
+            train_mask=outer_tr & (~provisional_mask),
+            provisional_mask=provisional_mask,
+            mun_weather_cache=mun_cache_obs,
+        )
 
         # Fit Mainland National Prior weights once so national prior is projected causally at each NWP lead k
         mainland_ids = [
@@ -411,8 +442,15 @@ def run_validation() -> Dict[str, Any]:
         nat_base_sum = np.zeros(len(dates), dtype=float)
         nat_pred_sum_by_lead = {k: np.zeros(len(dates), dtype=float) for k in eval_leads}
 
-        outage_res = {"full_v10": [], "failover_v10": [], "naive_zero": [], "baseline": []}
-        outage_auc = {"full_v10": [], "failover_v10": [], "naive_zero": []}
+        outage_res = {"full_v10": [], "failover_v10": [], "true_blackout_v10": [], "naive_zero": [], "baseline": []}
+        outage_auc = {"full_v10": [], "failover_v10": [], "true_blackout_v10": [], "naive_zero": []}
+        crps_list_m, crps_list_b, wis_list_m, wis_list_b = [], [], [], []
+        nat_full_pred_22_26 = np.zeros(len(dates), dtype=float)
+        nat_calor_pred_22_26 = np.zeros(len(dates), dtype=float)
+        nat_lo_22_26 = np.zeros(len(dates), dtype=float)
+        nat_hi_22_26 = np.zeros(len(dates), dtype=float)
+        nat_base_22_26 = np.zeros(len(dates), dtype=float)
+        nat_obs_22_26 = np.zeros(len(dates), dtype=float)
 
         for u in sorted(meta["uls_41"], key=lambda x: pt_sort_key(x["name"])):
             uid = u["id"]
@@ -531,7 +569,7 @@ def run_validation() -> Dict[str, Any]:
                 train_mask=outer_tr & valid & (~provisional_mask), provisional_mask=provisional_mask,
                 ridge_lambda=u_lam, ar_alpha=u_ar, elderly_pct=e65, elderly_75_pct=e75,
                 ed_extra=ed_d, prior_weight=u_pw, national_prior_rel=nat_prior_outer,
-                is_island=is_island, compute_multistrata=False,
+                is_island=is_island, compute_multistrata=True,
             )
             outage_mask = dt >= pd.Timestamp("2022-05-01")
             ed_fail = {
@@ -548,6 +586,13 @@ def run_validation() -> Dict[str, Any]:
                 ed_extra=ed_fail, prior_weight=u_pw, national_prior_rel=nat_prior_outer,
                 is_island=is_island, compute_multistrata=False,
             )
+            fit_blackout = fit_serfling_and_dlnm(
+                dates=dates, deaths=deaths_arr, w=w_obs,
+                train_mask=outer_tr & valid & (~provisional_mask), provisional_mask=provisional_mask,
+                ridge_lambda=u_lam, ar_alpha=u_ar, elderly_pct=e65, elderly_75_pct=e75,
+                ed_extra=ed_fail, prior_weight=u_pw, national_prior_rel=nat_prior_blackout,
+                is_island=is_island, compute_multistrata=False,
+            )
             fit_naive = fit_serfling_and_dlnm(
                 dates=dates, deaths=deaths_arr, w=w_obs,
                 train_mask=outer_tr & valid & (~provisional_mask), provisional_mask=provisional_mask,
@@ -556,14 +601,41 @@ def run_validation() -> Dict[str, Any]:
                 is_island=is_island, compute_multistrata=False,
             )
             y_f = deaths_arr[te_full]
-            outage_res["baseline"].append(_rmse(y_f, fit_full["baseline"][te_full]))
-            outage_res["full_v10"].append(_rmse(y_f, fit_full["pred_deaths"][te_full]))
+            b_f = fit_full["baseline"][te_full]
+            p_f = fit_full["pred_deaths"][te_full]
+            outage_res["baseline"].append(_rmse(y_f, b_f))
+            outage_res["full_v10"].append(_rmse(y_f, p_f))
             outage_res["failover_v10"].append(_rmse(y_f, fit_fail["pred_deaths"][te_full]))
+            outage_res["true_blackout_v10"].append(_rmse(y_f, fit_blackout["pred_deaths"][te_full]))
             outage_res["naive_zero"].append(_rmse(y_f, fit_naive["pred_deaths"][te_full]))
+
+            # Proper scoring per ULS (CRPS & Winkler 95% Interval Score)
+            sig_m_u = np.maximum((fit_full["pred_hi"][te_full] - fit_full["pred_lo"][te_full]) / (2.0 * 1.96), 0.5)
+            tr_f_m = outer_tr & valid & is_summer & (~provisional_mask)
+            phi_b_u = float(np.clip(np.mean(((deaths_arr[tr_f_m] - fit_full["baseline"][tr_f_m]) ** 2) / np.maximum(fit_full["baseline"][tr_f_m], 0.8)), 1.0, 12.0))
+            sig_b_u = np.sqrt(np.maximum(phi_b_u * b_f, 0.5))
+            cm_u, cb_u, _ = compute_crpss(y_f, p_f, sig_m_u, b_f, sig_b_u)
+            wm_u, wb_u, _ = compute_winkler_skill(
+                y_f, fit_full["pred_lo"][te_full], fit_full["pred_hi"][te_full],
+                np.maximum(0.0, b_f - 1.96 * sig_b_u), b_f + 1.96 * sig_b_u,
+            )
+            crps_list_m.append(cm_u)
+            crps_list_b.append(cb_u)
+            wis_list_m.append(wm_u)
+            wis_list_b.append(wb_u)
+
+            nat_obs_22_26 += np.where(valid, deaths_arr, 0.0)
+            nat_base_22_26 += fit_full["baseline"]
+            nat_full_pred_22_26 += fit_full["pred_deaths"]
+            nat_calor_pred_22_26 += np.maximum(0.1, fit_full["baseline"] + fit_full["pure_heat_excess"])
+            nat_lo_22_26 += fit_full["pred_lo"]
+            nat_hi_22_26 += fit_full["pred_hi"]
+
             y_bin_f = (rel3_obs[te_full] >= 15.0).astype(int)
             if 3 <= int(y_bin_f.sum()) <= len(y_bin_f) - 3:
                 outage_auc["full_v10"].append(float(roc_auc_score(y_bin_f, fit_full["pyra"][te_full])))
                 outage_auc["failover_v10"].append(float(roc_auc_score(y_bin_f, fit_fail["pyra"][te_full])))
+                outage_auc["true_blackout_v10"].append(float(roc_auc_score(y_bin_f, fit_blackout["pyra"][te_full])))
                 outage_auc["naive_zero"].append(float(roc_auc_score(y_bin_f, fit_naive["pyra"][te_full])))
 
         n_eval_days = int(nwp_eval_mask.sum())
@@ -607,14 +679,87 @@ def run_validation() -> Dict[str, Any]:
                 "national_pr_auc_15pct": round(nat_pr, 3) if nat_pr is not None else None,
             }
 
+        # 2D Operational Predictability Horizon Surface: Lead (D+0..D+7) x Hazard-Severity Regime
+        tx_n02 = _build_lag_block(w_nat_obs["tmax_c"], 0, 2)
+        tn_n02 = _build_lag_block(w_nat_obs["tmin_c"], 0, 2)
+        pm_n02 = _build_lag_block(w_nat_obs["pm25_max"], 0, 2)
+        o3_n02 = _build_lag_block(w_nat_obs["o3_max"], 0, 2)
+        sev_masks = {
+            "all_summer": ("All Summer Days", nwp_eval_mask),
+            "moderate_p75": ("Moderate Heat (>= P75)", nwp_eval_mask & (tx_n02 >= pre_nat["p75_tmax"])),
+            "severe_p90": ("Severe Heat (>= P90)", nwp_eval_mask & (tx_n02 >= pre_nat["p90_tmax"])),
+            "extreme_night": ("Extreme / Tropical Night", nwp_eval_mask & ((tx_n02 >= pre_nat["p97_tmax"] - 1.5) | (tn_n02 >= 20.0))),
+            "compound_smoke_o3": ("Compound Heat + Smoke/O3", nwp_eval_mask & (tx_n02 >= pre_nat["p90_tmax"]) & ((pm_n02 > pre_nat["p85_pm25"]) | (o3_n02 > pre_nat["p85_o3"]))),
+        }
+        horizon_severity_matrix: Dict[str, Any] = {}
+        for skey, (slabel, smask) in sev_masks.items():
+            n_s = int(smask.sum())
+            lead_row = {}
+            for k in eval_leads:
+                if n_s < 10:
+                    lead_row[str(k)] = {"n_days": n_s, "rmse_skill_pct": None}
+                    continue
+                rb_s = _rmse(nat_obs_sum[smask], nat_base_sum[smask])
+                rp_s = _rmse(nat_obs_sum[smask], nat_pred_sum_by_lead[k][smask])
+                lead_row[str(k)] = {
+                    "n_days": n_s,
+                    "rmse_skill_pct": round(100.0 * (rb_s - rp_s) / max(rb_s, 1e-6), 2),
+                }
+            horizon_severity_matrix[skey] = {"label": slabel, "n_days": n_s, "by_lead": lead_row}
+
+        # Proper Probabilistic Scoring, 1,000x Moving-Block Bootstrap CIs, Diebold-Mariano HAC & Vickers-Elkin DCA (2022 - 2026)
+        nat_te_22_26 = outer_te_full
+        y_n_te = nat_obs_22_26[nat_te_22_26]
+        b_n_te = nat_base_22_26[nat_te_22_26]
+        p_n_te = nat_full_pred_22_26[nat_te_22_26]
+        pc_n_te = nat_calor_pred_22_26[nat_te_22_26]
+        nat_ci_lo, nat_ci_hi = moving_block_bootstrap_skill_ci(y_n_te, p_n_te, b_n_te, block_len=7, n_boot=1000, seed=42)
+        nat_dm_stat, nat_dm_p = diebold_mariano_hac_pvalue(y_n_te, p_n_te, b_n_te, max_lag=7)
+
+        y3_n = pd.Series(nat_obs_22_26).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
+        b3_n = pd.Series(nat_base_22_26).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
+        p3_n = pd.Series(nat_full_pred_22_26).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
+        pc3_n = pd.Series(nat_calor_pred_22_26).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
+        y3_bin_n = ((100.0 * (y3_n[nat_te_22_26] - b3_n[nat_te_22_26]) / np.maximum(b3_n[nat_te_22_26], 1.0)) >= 15.0).astype(int)
+        # Calibrate logistic P(Excess >= 15%) strictly on pre-2022 training summers!
+        tr_sum_n = outer_tr & is_summer & (~provisional_mask)
+        y3_bin_tr = ((100.0 * (y3_n[tr_sum_n] - b3_n[tr_sum_n]) / np.maximum(b3_n[tr_sum_n], 1.0)) >= 15.0).astype(int)
+        rel3_full_all = 100.0 * (p3_n - b3_n) / np.maximum(b3_n, 1.0)
+        rel3_calor_all = 100.0 * (pc3_n - b3_n) / np.maximum(b3_n, 1.0)
+
+        from sklearn.linear_model import LogisticRegression
+        lr_f = LogisticRegression(C=1.0).fit(rel3_full_all[tr_sum_n].reshape(-1, 1), y3_bin_tr)
+        lr_c = LogisticRegression(C=1.0).fit(rel3_calor_all[tr_sum_n].reshape(-1, 1), y3_bin_tr)
+        prob_full_te = lr_f.predict_proba(rel3_full_all[nat_te_22_26].reshape(-1, 1))[:, 1]
+        prob_calor_te = lr_c.predict_proba(rel3_calor_all[nat_te_22_26].reshape(-1, 1))[:, 1]
+
+        rel_bins = compute_reliability_bins(y3_bin_n, prob_full_te, n_bins=8)
+        auc_ci_lo, auc_ci_hi = moving_block_bootstrap_auc_ci(y3_bin_n, prob_full_te, block_len=7, n_boot=1000, seed=42)
+        dca_nat = compute_decision_curve_net_benefit(
+            y3_bin_n, {"pyra_full": prob_full_te, "pyra_calor": prob_calor_te}
+        )
+        mean_crps_m = float(np.mean(crps_list_m))
+        mean_crps_b = float(np.mean(crps_list_b))
+        mean_wis_m = float(np.mean(wis_list_m))
+        mean_wis_b = float(np.mean(wis_list_b))
+
         ob = float(np.mean(outage_res["baseline"]))
         of = float(np.mean(outage_res["full_v10"]))
         ofa = float(np.mean(outage_res["failover_v10"]))
+        otb = float(np.mean(outage_res["true_blackout_v10"]))
         on = float(np.mean(outage_res["naive_zero"]))
         payload = {
             "generated_at": utc_now_iso(),
             "source": "Open-Meteo Historical Previous Runs API (ECMWF IFS 0.25 deg archived operational NWP forecasts D+1..D+7, summers 2024 - 2026)",
             "train_cutoff": "2022-05-01",
+            "as_of_latency_protocol": {
+                "mortality_sico_lag_days": 3,
+                "clinical_ed_csh_lag_days": 3,
+                "air_quality_cams_lag_days": 1,
+                "nwp_weather_source": "Archived ECMWF IFS 0.25 deg (D+1..D+7)",
+                "ar_decay_factor": 0.80,
+                "true_national_blackout_tested": True,
+            },
             "nwp_eval_window": {
                 "start": str(dates[int(np.where(nwp_eval_mask)[0][0])]) if np.any(nwp_eval_mask) else None,
                 "end": str(dates[int(np.where(nwp_eval_mask)[0][-1])]) if np.any(nwp_eval_mask) else None,
@@ -623,17 +768,36 @@ def run_validation() -> Dict[str, Any]:
                 "nwp_db_rows": int(sync_info.get("rows", 0)),
             },
             "by_lead_days": by_lead_summary,
+            "horizon_severity_matrix": horizon_severity_matrix,
+            "proper_scoring_and_dca_2022_2026": {
+                "mean_uls_crps_model": round(mean_crps_m, 4),
+                "mean_uls_crps_baseline": round(mean_crps_b, 4),
+                "mean_uls_crpss_pct": round(100.0 * (1.0 - mean_crps_m / max(mean_crps_b, 1e-6)), 2),
+                "mean_uls_wis_model": round(mean_wis_m, 4),
+                "mean_uls_wis_baseline": round(mean_wis_b, 4),
+                "mean_uls_wis_skill_pct": round(100.0 * (1.0 - mean_wis_m / max(mean_wis_b, 1e-6)), 2),
+                "national_1d_skill_ci95_lo": nat_ci_lo,
+                "national_1d_skill_ci95_hi": nat_ci_hi,
+                "national_dm_stat": nat_dm_stat,
+                "national_dm_pvalue": round(nat_dm_p, 6),
+                "national_roc_auc_15pct_ci95": [auc_ci_lo, auc_ci_hi],
+                "reliability_calibration": rel_bins,
+                "decision_curve_analysis": dca_nat,
+            },
             "clinical_outage_resilience_2022_2026": {
                 "n_uls": len(outage_res["full_v10"]),
                 "mean_rmse_baseline": round(ob, 4),
                 "mean_rmse_full_v10": round(of, 4),
                 "mean_rmse_failover_v10": round(ofa, 4),
+                "mean_rmse_true_blackout_v10": round(otb, 4),
                 "mean_rmse_naive_zero": round(on, 4),
                 "skill_full_v10_pct": round(100.0 * (ob - of) / ob, 2),
                 "skill_failover_v10_pct": round(100.0 * (ob - ofa) / ob, 2),
+                "skill_true_blackout_v10_pct": round(100.0 * (ob - otb) / ob, 2),
                 "skill_naive_zero_pct": round(100.0 * (ob - on) / ob, 2),
                 "mean_roc_auc_full_v10": round(float(np.mean(outage_auc["full_v10"])), 3),
                 "mean_roc_auc_failover_v10": round(float(np.mean(outage_auc["failover_v10"])), 3),
+                "mean_roc_auc_true_blackout_v10": round(float(np.mean(outage_auc["true_blackout_v10"])), 3),
                 "mean_roc_auc_naive_zero": round(float(np.mean(outage_auc["naive_zero"])), 3),
             },
         }
